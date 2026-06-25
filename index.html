@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>全自動農園シミュレーター・コンプリート</title>
+    <style>
+        body { margin: 0; background-color: #f0f0f0; display: flex; justify-content: center; align-items: center; height: 100vh; font-family: sans-serif; user-select: none; }
+        canvas { background-color: #e0f7fa; border: 4px solid #333; }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas" width="600" height="400"></canvas>
+
+<script>
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+const STAGE_WIDTH = 4000; // 畑が無限に増えるようにさらにステージを右に拡張！
+const GROUND_Y = 360;
+
+// プレイヤー
+const player = {
+    x: 100, y: 200, width: 40, height: 40, vx: 0, vy: 0,
+    speed: 4, jumpPower: -10, gravity: 0.5, isGrounded: false,
+    apples: 0, turnips: 0, tomatoes: 0, soups: 0, cidres: 0, coins: 500, // 初期500G
+    hasTomatoSeed: false
+};
+
+// オブジェクト配列
+const appleRobots = [];
+const farmRobots = [];
+const crows = [];
+const apples = [];
+
+// 天気とそよ風
+let weather = "sunny"; let weatherTimer = 1800;
+let windTimer = 900; let windEffectTimer = 0;
+
+// 通知
+let notificationText = ""; let notificationTimer = 0;
+function showNotify(text) { notificationText = text; notificationTimer = 120; }
+
+let cameraX = 0; let isShopOpen = false;
+
+// 🌲 木のデータ（最初は3本。ショップで金の木を買うと増える）
+const trees = [{ x: 150, y: 150, width: 80, isGold: false }, { x: 350, y: 130, width: 90, isGold: false }, { x: 550, y: 160, width: 70, isGold: false }];
+
+// 🌾 畑のデータ
+const fields = [
+    { x: 950, y: GROUND_Y - 10, width: 60, height: 10, state: "empty", type: "turnip", timer: 0 },
+    { x: 1100, y: GROUND_Y - 10, width: 60, height: 10, state: "empty", type: "turnip", timer: 0 }
+];
+
+// 各エリアの建物
+const kitchen = { x: 1650, y: GROUND_Y - 80, width: 80, height: 80 };
+const shippingBox = { x: 1850, y: GROUND_Y - 40, width: 50, height: 40 }; // ★新設：出荷箱
+const shop = { x: 2450, y: GROUND_Y - 80, width: 90, height: 80 };
+const keys = {};
+
+// キー入力
+window.addEventListener("keydown", (e) => {
+    if (isShopOpen) {
+        if (e.key === "1") buyItem("boots", 100);
+        if (e.key === "2") buyItem("hoe", 150);
+        if (e.key === "3") buyItem("tomato", 200);
+        if (e.key === "4") buyItem("gold_tree", 600); // ★金の木
+        if (e.key === "5") buyItem("apple_robot", 400);
+        if (e.key === "6") buyItem("farm_robot", 400);
+        if (e.key === "Escape" || e.key === "z" || e.key === "Z") { isShopOpen = false; clearKeys(); }
+        return;
+    }
+    keys[e.key] = true;
+    if (e.key === " " && player.isGrounded) { player.vy = player.jumpPower; player.isGrounded = false; }
+    if (e.key === "c" || e.key === "C") interactWithField();
+    if (e.key === "x" || e.key === "X") tryCrafting();
+    if (e.key === "z" || e.key === "Z") {
+        if (player.x + player.width > shop.x && player.x < shop.x + shop.width && player.isGrounded) {
+            isShopOpen = true; clearKeys();
+        }
+    }
+});
+window.addEventListener("keyup", (e) => { keys[e.key] = false; });
+function clearKeys() { for (let key in keys) { keys[key] = false; } player.vx = 0; }
+
+// アイテム購入
+function buyItem(itemType, cost) {
+    if (player.coins < cost) { showNotify("❌ コインが足りません！"); return; }
+    if (itemType === "boots") {
+        player.coins -= cost; player.speed += 1.5; showNotify("👟 スピードブーツを購入！速度UP！");
+    } else if (itemType === "hoe") {
+        player.coins -= cost;
+        const nextX = 950 + fields.length * 150;
+        fields.push({ x: nextX, y: GROUND_Y - 10, width: 60, height: 10, state: "empty", type: player.hasTomatoSeed ? "tomato" : "turnip", timer: 0 });
+        showNotify("🌾 新しい畑を開墾した！(ロボの活動範囲も拡大！)");
+    } else if (itemType === "tomato") {
+        if (player.hasTomatoSeed) { showNotify("❌ 既にトマトの苗は持っています"); return; }
+        player.coins -= cost; player.hasTomatoSeed = true; showNotify("🍅 トマトの苗を購入！畑ロボもトマトを植えます！");
+    } else if (itemType === "gold_tree") {
+        player.coins -= cost;
+        const nextTreeX = 150 + trees.length * 180;
+        trees.push({ x: nextTreeX, y: 140, width: 75, isGold: true });
+        showNotify("✨ 金のなる木を植えました！高額の金りんごが実ります！");
+    } else if (itemType === "apple_robot") {
+        player.coins -= cost; appleRobots.push({ x: 100 + Math.random() * 500, y: GROUND_Y - 30, width: 30, height: 30, vx: 1.5 });
+        showNotify("🤖 果樹園ロボを配備しました！");
+    } else if (itemType === "farm_robot") {
+        player.coins -= cost; farmRobots.push({ x: 950, y: GROUND_Y - 30, width: 30, height: 30, vx: 1.5 });
+        showNotify("🚜 畑仕事ロボを配備しました！");
+    }
+    isShopOpen = false; clearKeys();
+}
+
+function interactWithField() {
+    fields.forEach(field => {
+        if ((player.x + player.width > field.x) && (player.x < field.x + field.width) && player.isGrounded) {
+            if (field.state === "empty") { field.state = "growing"; field.type = player.hasTomatoSeed ? "tomato" : "turnip"; field.timer = field.type === "tomato" ? 300 : 180; }
+            else if (field.state === "ready") {
+                field.state = "empty";
+                if (field.type === "tomato") { player.tomatoes++; showNotify("🍅 トマトを収穫した！"); }
+                else { player.turnips++; showNotify("🌾 カブを収穫した！"); }
+            }
+        }
+    });
+}
+
+function tryCrafting() {
+    if (player.x + player.width > kitchen.x && player.x < kitchen.x + kitchen.width && player.isGrounded) {
+        if (player.apples >= 1 && player.turnips >= 1) { player.apples--; player.turnips--; player.soups++; showNotify("🍲 スープを調理した！"); }
+        else if (player.apples >= 3) { player.apples -= 3; player.cidres++; showNotify("🍾 シードルを醸造した！"); }
+        else { showNotify("❌ 材料不足(スープ:りんご1+カブ1 / シードル:りんご3)"); }
+    }
+}
+
+// りんご生成（金の木からは金りんご）
+function spawnAppleOnTree() {
+    const targetTree = trees[Math.floor(Math.random() * trees.length)];
+    const randomAngle = Math.random() * Math.PI * 2; const randomRadius = Math.random() * (targetTree.width / 2);
+    apples.push({
+        x: targetTree.x + Math.cos(randomAngle) * randomRadius, y: targetTree.y + Math.sin(randomAngle) * randomRadius,
+        size: 16, isFalling: false, fallSpeed: 0, timer: Math.random() * 150 + 50, isGold: targetTree.isGold
+    });
+}
+setInterval(spawnAppleOnTree, 1200);
+
+// カラス生成
+setInterval(() => { if (apples.length > 0) crows.push({ x: Math.random() > 0.5 ? -30 : STAGE_WIDTH + 30, y: 50, width: 24, height: 18, speed: 2, targetApple: null }); }, 10000);
+
+// メインループ
+function gameLoop() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (!isShopOpen) {
+        player.vx = 0; if (keys["ArrowLeft"]) player.vx = -player.speed; if (keys["ArrowRight"]) player.vx = player.speed; player.x += player.vx;
+        if (player.x < 0) player.x = 0; if (player.x > STAGE_WIDTH - player.width) player.x = STAGE_WIDTH - player.width;
+        player.vy += player.gravity; player.y += player.vy;
+        if (player.y >= GROUND_Y - player.height) { player.y = GROUND_Y - player.height; player.vy = 0; player.isGrounded = true; }
+    }
+
+    weatherTimer--; if (weatherTimer <= 0) { weatherTimer = 1800; weather = weather === "sunny" ? "rainy" : "sunny"; showNotify(weather === "rainy" ? "🌧️ 雨が降り始めた！作物の成長が3倍！" : "☀️ 晴れ間が戻ってきた！"); }
+    windTimer--; if (windTimer <= 0) { windTimer = 900; windEffectTimer = 60; showNotify("🍃 そよ風が吹いて果実が落ちた！ 🍃"); apples.forEach(apple => { apple.isFalling = true; }); }
+
+    cameraX = player.x - canvas.width / 2; if (cameraX < 0) cameraX = 0; if (cameraX > STAGE_WIDTH - canvas.width) cameraX = STAGE_WIDTH - canvas.width;
+
+    // 背景地面
+    ctx.fillStyle = weather === "rainy" ? "#689f38" : "#8bc34a"; ctx.fillRect(0 - cameraX, GROUND_Y, STAGE_WIDTH, canvas.height - GROUND_Y);
+
+    if (weather === "rainy") {
+        ctx.fillStyle = "rgba(0, 145, 234, 0.15)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.lineWidth = 1;
+        for(let i=0; i<10; i++) { ctx.beginPath(); let rx = Math.random()*canvas.width; let ry = Math.random()*canvas.height; ctx.moveTo(rx, ry); ctx.lineTo(rx-5, ry+15); ctx.stroke(); }
+    }
+    if (windEffectTimer > 0) { windEffectTimer--; ctx.fillStyle = "rgba(129, 199, 132, 0.2)"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+
+    // テキスト
+    ctx.fillStyle = "#333"; ctx.font = "14px sans-serif";
+    ctx.fillText("🌲 果樹園", 100 - cameraX, GROUND_Y + 30); ctx.fillText("🌾 畑エリア", 950 - cameraX, GROUND_Y + 30);
+    ctx.fillText("🍳 キッチン", 1650 - cameraX, GROUND_Y + 30); ctx.fillText("📦 出荷箱", 1850 - cameraX, GROUND_Y + 30); ctx.fillText("🏪 ショップ", 2450 - cameraX, GROUND_Y + 30);
+
+    // 木の描画
+    trees.forEach(tree => {
+        ctx.fillStyle = "#795548"; ctx.fillRect(tree.x - 10 - cameraX, tree.y, 20, GROUND_Y - tree.y);
+        ctx.fillStyle = tree.isGold ? "#fbc02d" : "#2e7d32"; // 金の木は黄色い葉っぱ
+        ctx.beginPath(); ctx.arc(tree.x - cameraX, tree.y, tree.width / 2, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // 畑の描画
+    fields.forEach(field => {
+        ctx.fillStyle = field.state === "empty" ? "#a1887f" : "#5d4037"; ctx.fillRect(field.x - cameraX, field.y, field.width, field.height);
+        if (field.state === "growing") {
+            field.timer -= (weather === "rainy" ? 3 : 1); if (field.timer <= 0) field.state = "ready";
+            ctx.fillStyle = "#4caf50"; ctx.fillRect(field.x + field.width / 2 - 4 - cameraX, field.y - 10, 8, 10);
+        } else if (field.state === "ready") {
+            if (field.type === "tomato") { ctx.fillStyle = "#4caf50"; ctx.fillRect(field.x + field.width / 2 - 4 - cameraX, field.y - 16, 8, 8); ctx.fillStyle = "#f44336"; ctx.beginPath(); ctx.arc(field.x + field.width / 2 - cameraX, field.y - 6, 8, 0, Math.PI * 2); ctx.fill(); }
+            else { ctx.fillStyle = "#4caf50"; ctx.fillRect(field.x + field.width / 2 - 6 - cameraX, field.y - 18, 12, 10); ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(field.x + field.width / 2 - cameraX, field.y - 5, 8, 0, Math.PI * 2); ctx.fill(); }
+        }
+    });
+
+    // キッチン
+    ctx.fillStyle = "#b0bec5"; ctx.fillRect(kitchen.x - cameraX, kitchen.y, kitchen.width, kitchen.height);
+
+    // ★新要素：出荷箱（近づくだけで手持ちの換金アイテムをその場で即座に全自動売却！）
+    ctx.fillStyle = "#a73a00"; ctx.fillRect(shippingBox.x - cameraX, shippingBox.y, shippingBox.width, shippingBox.height);
+    ctx.fillStyle = "#fff"; ctx.font = "11px sans-serif"; ctx.fillText("SELL", shippingBox.x + 11 - cameraX, shippingBox.y + 24);
+    if (player.x + player.width > shippingBox.x && player.x < shippingBox.x + shippingBox.width && player.isGrounded) {
+        let earn = 0;
+        if (player.soups > 0) { earn += player.soups * 50; player.soups = 0; }
+        if (player.cidres > 0) { earn += player.cidres * 30; player.cidres = 0; }
+        if (player.tomatoes > 0) { earn += player.tomatoes * 40; player.tomatoes = 0; }
+        if (earn > 0) { player.coins += earn; showNotify(`📦 出荷箱からドローン発進！ ${earn}G 獲得！`); }
+    }
+
+    // ショップ
+    ctx.fillStyle = "#ffb74d"; ctx.fillRect(shop.x - cameraX, shop.y, shop.width, shop.height);
+    if (player.x + player.width > shop.x && player.x < shop.x + shop.width && player.isGrounded) {
+        ctx.fillStyle = "#333"; ctx.font = "13px sans-serif"; ctx.fillText("[Z]で店を開く", shop.x - 5 - cameraX, shop.y - 15);
+    }
+
+    // カラス
+    for (let i = crows.length - 1; i >= 0; i--) {
+        let crow = crows[i]; if (!crow.targetApple || !apples.includes(crow.targetApple)) { crow.targetApple = apples.find(a => a.isFalling && a.y >= GROUND_Y - a.size); }
+        if (crow.targetApple) { if (crow.x < crow.targetApple.x) crow.x += crow.speed; else crow.x -= crow.speed; if (crow.y < crow.targetApple.y) crow.y += crow.speed;
+            if (Math.abs(crow.x - crow.targetApple.x) < 15 && Math.abs(crow.y - crow.targetApple.y) < 15) {
+                let idx = apples.indexOf(crow.targetApple); if (idx !== -1) apples.splice(idx, 1); crows.splice(i, 1); showNotify("🐦 カラスに果実を盗まれた！"); continue;
+            }
+        } else { crow.x += crow.speed; if (crow.x < -50 || crow.x > STAGE_WIDTH + 50) { crows.splice(i, 1); continue; } }
+        ctx.fillStyle = "#37474f"; ctx.fillRect(crow.x - cameraX, crow.y, crow.width, crow.height);
+        ctx.fillStyle = "#ffeb3b"; ctx.fillRect(crow.x + (crow.speed > 0 ? 20 : -2) - cameraX, crow.y + 4, 6, 4);
+        if (player.x + player.width > crow.x && player.x < crow.x + crow.width && player.y + player.height >= crow.y && player.y + player.height <= crow.y + 12 && player.vy > 0) {
+            player.vy = -6; crows.splice(i, 1); showNotify("⚔️ カラスを撃退した！"); continue;
+        }
+    }
+
+    // 果樹園ロボ
+    appleRobots.forEach(robot => { robot.x += robot.vx; if (robot.x < 30 || robot.x > 800) robot.vx *= -1; ctx.fillStyle = "#2196f3"; ctx.fillRect(robot.x - cameraX, robot.y, robot.width, robot.height); });
+
+    // 畑ロボ（★修正：右側の限界値を、一番最後に作られた畑のX座標＋100ピクセルに自動連動拡張！）
+    const farmRightLimit = fields[fields.length - 1].x + 100;
+    farmRobots.forEach(robot => {
+        robot.x += robot.vx;
+        if (robot.x < 850 || robot.x > farmRightLimit) robot.vx *= -1; // 開墾した分だけ遠くまで走る！
+        
+        fields.forEach(field => {
+            if (robot.x + robot.width > field.x && robot.x < field.x + field.width) {
+                if (field.state === "empty") { field.state = "growing"; field.type = player.hasTomatoSeed ? "tomato" : "turnip"; field.timer = field.type === "tomato" ? 300 : 180; }
+                else if (field.state === "ready") { field.state = "empty"; if (field.type === "tomato") player.tomatoes++; else player.turnips++; }
+            }
+        });
+        ctx.fillStyle = "#9c27b0"; ctx.fillRect(robot.x - cameraX, robot.y, robot.width, robot.height);
+    });
+
+    // りんご処理
+    for (let i = apples.length - 1; i >= 0; i--) {
+        let apple = apples[i]; if (!apple.isFalling) { apple.timer--; if (apple.timer <= 0) apple.isFalling = true; }
+        else { if (apple.y < GROUND_Y - apple.size) { apple.fallSpeed += 0.2; apple.y += apple.fallSpeed; } else { apple.y = GROUND_Y - apple.size; } }
+        
+        // 金のりんごは黄色、通常は赤色
+        ctx.fillStyle = apple.isGold ? "#ffd700" : "#f44336";
+        ctx.beginPath(); ctx.arc(apple.x - cameraX, apple.y, apple.size / 2, 0, Math.PI * 2); ctx.fill();
+
+        if (apple.x > player.x && apple.x < player.x + player.width && apple.y > player.y && apple.y < player.y + player.height) {
+            if (apple.isGold) { player.coins += 100; showNotify("✨ 金のりんごを直接100Gで売却した！"); } else { player.apples++; }
+            apples.splice(i, 1); continue;
+        }
+        appleRobots.forEach(robot => {
+            if (apple.x > robot.x && apple.x < robot.x + robot.width && apple.y > robot.y && apple.y < robot.y + robot.height) {
+                if (apple.isGold) { player.coins += 100; showNotify("🤖 ロボが金のりんごを発見！100G獲得！"); } else { player.apples++; }
+                apples.splice(i, 1);
+            }
+        });
+    }
+
+    // プレイヤー描画
+    ctx.fillStyle = "#e91e63"; ctx.fillRect(player.x - cameraX, player.y, player.width, player.height);
+
+    // UI
+    ctx.fillStyle = "rgba(255, 255, 255, 0.9)"; ctx.fillRect(10, 10, 260, 145); ctx.fillStyle = "#333"; ctx.font = "bold 12px sans-serif";
+    ctx.fillText(`💰 コイン: ${player.coins} G  (${weather === "sunny"?"☀️晴れ":"🌧️雨・成長3倍!"})`, 20, 28);
+    ctx.fillText(`🍎 りんご: ${player.apples} 個  /  🌾 カブ: ${player.turnips} 個`, 20, 50);
+    ctx.fillText(`🍅 トマト: ${player.tomatoes} 個 (出荷箱で1玉40G)`, 20, 72);
+    ctx.fillText(`🍲 スープ: ${player.soups} 杯  /  🍾 シードル: ${player.cidres} 杯`, 20, 94);
+    ctx.fillText(`🤖 ロボ: ${appleRobots.length}台 / 🚜 畑ロボ: ${farmRobots.length}台`, 20, 116);
+    ctx.fillText(`🌾 総畑数: ${fields.length} 面 (ロボ最大射程: ${Math.floor(farmRightLimit)}m)`, 20, 138);
+
+    if (notificationTimer > 0) { notificationTimer--; ctx.fillStyle = "rgba(0,0,0,0.8)"; ctx.fillRect(130, 15, 340, 32); ctx.fillStyle = "#fff"; ctx.font = "12px sans-serif"; ctx.textAlign = "center"; ctx.fillText(notificationText, 300, 36); ctx.textAlign = "left"; }
+
+    // ショップUI
+    if (isShopOpen) {
+        ctx.fillStyle = "rgba(0, 0, 0, 0.5)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff8e1"; ctx.strokeStyle = "#ffb74d"; ctx.lineWidth = 5; ctx.fillRect(70, 15, 460, 370); ctx.strokeRect(70, 15, 460, 370);
+        ctx.fillStyle = "#5d4037"; ctx.font = "bold 16px sans-serif"; ctx.fillText("🏪 ながおか総合農具モール 🏪", 180, 45);
+        ctx.font = "12px sans-serif"; ctx.fillText(`所持金: ${player.coins} G`, 100, 75);
+        ctx.fillText("---------------------------------------------------------------", 100, 95);
+        ctx.fillText("[1] スピードブーツ 👟 ・・・・・ 100 G (プレイヤーの速度UP)", 100, 120);
+        ctx.fillText(`[2] 開墾用のクワ 🌾 ・・・・・ 150 G (畑を右に無限増設 / 現在:${fields.length}面)`, 100, 160);
+        ctx.fillText(`[3] 高級トマトの苗 🍅 ・・・・・ 200 G (畑ロボもトマト対応に！)`, 100, 200);
+        ctx.fillText(`[4] ✨金のなる木の種 ✨ ・・・・ 600 G (1玉100Gの金りんごの木を増設)`, 100, 240);
+        ctx.fillText("[5] 果樹園ロボ 🤖 ・・・・・・・ 400 G (自動りんご拾いロボ)", 100, 280);
+        ctx.fillText("[6] 畑仕事ロボ 🚜 ・・・・・・・ 400 G (可変対応・自動種まき＆収穫)", 100, 320);
+        ctx.font = "bold 12px sans-serif"; ctx.fillStyle = "#f44336"; ctx.fillText("[Esc] または [Z] キーでモールを閉じる", 190, 365);
+    }
+    requestAnimationFrame(gameLoop);
+}
+gameLoop();
+</script>
+
+</body>
+</html>
